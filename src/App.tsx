@@ -50,6 +50,14 @@ export default function App() {
       .then((s) => !disposed && applySnap(s))
       .catch((e) => !disposed && setFatal(String(e)));
 
+    // 启动期产生的提示（快捷键占用、端口不可用等）需要在界面就绪后补显
+    api
+      .takeNotices()
+      .then((list) => {
+        if (!disposed) list.forEach((text) => notify("info", text));
+      })
+      .catch(() => undefined);
+
     subs.push(on<Snapshot>("snapshot", applySnap));
     subs.push(on<string>("notice", (p) => notify("info", p)));
     subs.push(

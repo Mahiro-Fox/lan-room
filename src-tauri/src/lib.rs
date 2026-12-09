@@ -1,4 +1,5 @@
 mod commands;
+mod log;
 mod net;
 mod settings;
 mod shortcut;
@@ -24,6 +25,15 @@ fn shortcut_candidates(preferred: &str) -> Vec<String> {
 }
 
 pub fn run() {
+    // 必须最先执行：后面的初始化/panic 都要靠它留下现场
+    log::init();
+
+    // 隐藏诊断入口：只探测网络端口，把结果写进日志后退出，不启动界面
+    if std::env::args().any(|a| a == "--probe-port") {
+        net::probe_port();
+        return;
+    }
+
     tauri::Builder::default()
         // 单例：必须最先注册，第二次启动只会聚焦已有窗口
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -63,8 +73,7 @@ pub fn run() {
             let loaded = settings::load(&handle);
 
             let settings = Arc::new(Mutex::new(loaded.clone()));
-            let net = net::Net::new(handle.clone(), Arc::clone(&settings))
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let net = net::Net::new(handle.clone(), Arc::clone(&settings));
 
             let rt = Runtime {
                 net: Arc::clone(&net),
@@ -99,23 +108,33 @@ pub fn run() {
                     next.shortcut = active.clone();
                     *rt.shortcut.lock().unwrap_or_else(|e| e.into_inner()) = active;
                     if let Err(e) = settings::save(&handle, &next) {
-                        eprintln!("[settings] 保存失败: {e}");
+                        log::error(&format!("[settings] 保存失败: {e}"));
                     }
                     *settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
                 }
                 Some(_) => {}
                 None => {
-                    eprintln!("[shortcut] 全部候选组合注册失败: {last_err}");
+                    log::error(&format!("[shortcut] 全部候选组合注册失败: {last_err}"));
                     rt.notice(format!(
                         "全局快捷键注册失败：{last_err}，请到设置里换一个组合"
                     ));
                 }
             }
 
+            // 端口绑定失败时仍正常启动，用界面提示替代静默退出
+            if !net.network_ready() {
+                rt.notice(net.port_error());
+            }
+
             app.manage(rt);
             net.spawn();
 
             tray::build(&handle)?;
+            if net.network_ready() {
+                log::info(&format!("初始化完成：UDP {} 端口已绑定，托盘已创建", net::PORT));
+            } else {
+                log::error("初始化完成，但网络端口不可用，已进入降级模式");
+            }
 
             // 隐藏的诊断参数：--test-toast 用于确认系统通知链路是否正常
             if std::env::args().any(|a| a == "--test-toast") {

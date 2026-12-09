@@ -7,6 +7,8 @@ const MOCK = import.meta.env.VITE_MOCK === "1";
 
 export const api = {
   bootstrap: () => (MOCK ? Promise.resolve(mock.snapshot()) : invoke<Snapshot>("bootstrap")),
+  takeNotices: () =>
+    MOCK ? Promise.resolve<string[]>([]) : invoke<string[]>("take_notices"),
   refresh: () => (MOCK ? Promise.resolve(mock.snapshot()) : invoke<Snapshot>("refresh")),
   saveSettings: (next: Settings) =>
     MOCK ? Promise.resolve(mock.snapshot()) : invoke<Snapshot>("save_settings", { next }),

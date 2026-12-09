@@ -1,3 +1,4 @@
+use crate::log;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -84,7 +85,7 @@ pub fn load(app: &AppHandle) -> Settings {
                 s
             }
             Err(e) => {
-                eprintln!("[settings] 解析失败，使用默认值: {e}");
+                log::error(&format!("[settings] 解析失败，使用默认值: {e}"));
                 Settings::default()
             }
         },

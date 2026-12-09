@@ -1,3 +1,4 @@
+use crate::log;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 
@@ -10,7 +11,7 @@ pub fn show(app: &AppHandle, title: &str, body: &str) {
         .body(body)
         .show();
     if let Err(e) = result {
-        eprintln!("[toast] 系统通知发送失败: {e}");
+        log::error(&format!("[toast] 系统通知发送失败: {e}"));
         let _ = app.emit("toast-error", e.to_string());
     }
 }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use crate::log;
 use crate::settings::{clean, Settings};
 
 /// 局域网发现端口（所有客户端必须一致）
@@ -183,7 +184,10 @@ pub struct Net {
     app: AppHandle,
     settings: Arc<Mutex<Settings>>,
     cid: String,
-    sock: UdpSocket,
+    /// 绑定失败时为 None：界面提示端口不可用，收发全部跳过，不再拖垮进程
+    sock: Option<UdpSocket>,
+    /// 绑定失败原因，用于界面提示和日志
+    bind_error: Option<String>,
     local_ip: Option<Ipv4Addr>,
     inner: Mutex<Inner>,
     last_emit: Mutex<String>,
@@ -191,17 +195,25 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new(app: AppHandle, settings: Arc<Mutex<Settings>>) -> Result<Arc<Self>, String> {
-        let sock = bind_socket()?;
+    pub fn new(app: AppHandle, settings: Arc<Mutex<Settings>>) -> Arc<Self> {
+        // 绑定失败不再让 setup 返回 Err（那样会 abort 整个进程），改为降级运行
+        let (sock, bind_error) = match bind_socket() {
+            Ok(sock) => (Some(sock), None),
+            Err(e) => {
+                log::error(&format!("[net] {e}"));
+                (None, Some(e))
+            }
+        };
 
         let local_ip = detect_local_ip();
         let nick = lock(&settings).nickname.clone();
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             app,
             settings,
             cid: Uuid::new_v4().to_string(),
             sock,
+            bind_error,
             local_ip,
             inner: Mutex::new(Inner {
                 rooms: HashMap::new(),
@@ -221,7 +233,29 @@ impl Net {
             }),
             last_emit: Mutex::new(String::new()),
             force_beat: AtomicU32::new(0),
-        }))
+        })
+    }
+
+    pub fn network_ready(&self) -> bool {
+        self.sock.is_some()
+    }
+
+    /// 端口不可用时给界面/命令的统一文案
+    pub fn port_error(&self) -> String {
+        match self.bind_error.as_deref() {
+            Some(e) => format!(
+                "局域网端口 {PORT} 不可用：{e}。若已安装 VPN 或安全软件，请退出后重新打开 LanRoom"
+            ),
+            None => format!("局域网端口 {PORT} 不可用"),
+        }
+    }
+
+    fn ensure_socket(&self) -> Result<(), String> {
+        if self.sock.is_some() {
+            Ok(())
+        } else {
+            Err(self.port_error())
+        }
     }
 
     /// 后台循环：收包线程 + 维护线程
@@ -229,33 +263,38 @@ impl Net {
     /// 收包必须独立成阻塞线程：早先的写法是「recv_from 80ms 超时 + sleep 200ms」轮询，
     /// 空闲时循环周期约 280ms，通知平均要多等 ~90ms、最坏 ~280ms 才被读出来。
     pub fn spawn(self: &Arc<Self>) {
-        let recv = Arc::clone(self);
-        thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            loop {
-                match recv.sock.recv_from(&mut buf) {
-                    Ok((n, src)) => {
-                        if let Ok(pkt) = serde_json::from_slice::<Packet>(&buf[..n]) {
-                            recv.handle(pkt, src);
+        // 绑定失败时没有 socket，只跑维护线程，界面由 port_error 提示
+        let recv_sock = self.sock.as_ref().and_then(|s| s.try_clone().ok());
+        if let Some(sock) = recv_sock {
+            let recv = Arc::clone(self);
+            thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            if let Ok(pkt) = serde_json::from_slice::<Packet>(&buf[..n]) {
+                                recv.handle(pkt, src);
+                            }
                         }
-                    }
-                    Err(e) => {
-                        // 超时不会出现（无读超时）；Windows 收到 ICMP 端口不可达时
-                        // 可能给 UDP socket 报 ConnectionReset，忽略后继续收即可
-                        if e.kind() != std::io::ErrorKind::WouldBlock
-                            && e.kind() != std::io::ErrorKind::TimedOut
-                        {
-                            trace!("收包出错: {e}");
-                            thread::sleep(Duration::from_millis(1));
+                        Err(e) => {
+                            // 超时不会出现（无读超时）；Windows 收到 ICMP 端口不可达时
+                            // 可能给 UDP socket 报 ConnectionReset，忽略后继续收即可
+                            if e.kind() != std::io::ErrorKind::WouldBlock
+                                && e.kind() != std::io::ErrorKind::TimedOut
+                            {
+                                trace!("收包出错: {e}");
+                                thread::sleep(Duration::from_millis(1));
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
 
         let net = Arc::clone(self);
         thread::spawn(move || {
-            let mut last_beat = Instant::now() - BEAT;
+            // checked_sub：开机不足 2 秒时 now() - BEAT 会 panic（release 下即整个进程 abort）
+            let mut last_beat = Instant::now().checked_sub(BEAT).unwrap_or_else(Instant::now);
             loop {
                 net.beat_if_due(&mut last_beat);
                 net.sweep();
@@ -285,17 +324,23 @@ impl Net {
     }
 
     fn broadcast_buf(&self, buf: &[u8]) {
+        let Some(sock) = self.sock.as_ref() else {
+            return;
+        };
         if buf.len() > 1200 {
             return;
         }
         for addr in self.targets() {
-            let _ = self.sock.send_to(buf, addr);
+            let _ = sock.send_to(buf, addr);
         }
     }
 
     fn unicast(&self, pkt: &Packet, addr: SocketAddr) {
+        let Some(sock) = self.sock.as_ref() else {
+            return;
+        };
         if let Ok(buf) = serde_json::to_vec(pkt) {
-            let _ = self.sock.send_to(&buf, addr);
+            let _ = sock.send_to(&buf, addr);
         }
     }
 
@@ -321,6 +366,9 @@ impl Net {
     /// 单播帧不会被 AP 攒到 DTIM 才下发，能绕开企业 WiFi 上「广播/多播被节流」造成的
     /// 100~300ms 延迟；重复到达的包由 mid 去重。
     fn deliver(&self, pkt: &Packet, rid: &str) {
+        let Some(sock) = self.sock.as_ref() else {
+            return;
+        };
         let Ok(buf) = serde_json::to_vec(pkt) else {
             return;
         };
@@ -328,7 +376,7 @@ impl Net {
             return;
         }
         for addr in self.peer_addrs(rid) {
-            let _ = self.sock.send_to(&buf, addr);
+            let _ = sock.send_to(&buf, addr);
         }
         self.broadcast_buf(&buf);
     }
@@ -603,6 +651,7 @@ impl Net {
         if lock(&self.settings).nickname.is_empty() {
             return Err("请先填写昵称".into());
         }
+        self.ensure_socket()?;
         let rid = Uuid::new_v4().to_string();
         {
             let mut inner = lock(&self.inner);
@@ -640,6 +689,7 @@ impl Net {
         if nick.is_empty() {
             return Err("请先填写昵称".into());
         }
+        self.ensure_socket()?;
         {
             let mut inner = lock(&self.inner);
             let prev = inner.me.room.replace(rid.clone());
@@ -706,6 +756,7 @@ impl Net {
     }
 
     pub fn send(&self, custom: Option<String>) -> Result<(), String> {
+        self.ensure_socket()?;
         let s = lock(&self.settings).clone();
         let (rid, nick, room_name, total) = {
             let mut inner = lock(&self.inner);
@@ -921,4 +972,73 @@ fn fill(template: &str, nick: &str, room: &str) -> String {
         .replace("{nick}", nick)
         .replace("{room}", room)
         .replace("{time}", &time)
+}
+
+/// 隐藏诊断入口 `--probe-port`：只做端口探测，结果写进 lanroom.log 后退出
+pub fn probe_port() {
+    log::info("==== 端口探测开始 ====");
+    log::info(&format!(
+        "系统 {}-{}，程序 {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    ));
+    log::info("提示：探测前请先退出正在运行的 LanRoom，否则结果会被旧实例影响");
+    log_shell(
+        "UDP 排除端口段",
+        "netsh",
+        &["int", "ipv4", "show", "excludedportrange", "protocol=udp"],
+    );
+    log_shell(
+        "UDP 动态端口范围",
+        "netsh",
+        &["int", "ipv4", "show", "dynamicport", "udp"],
+    );
+    log_netstat(PORT);
+
+    // 与正式启动完全相同的 socket 选项
+    match bind_socket() {
+        Ok(_) => log::info(&format!("绑定 0.0.0.0:{PORT}（REUSEADDR+BROADCAST，同正式启动）: 成功")),
+        Err(e) => log::error(&format!(
+            "绑定 0.0.0.0:{PORT}（REUSEADDR+BROADCAST，同正式启动）: {e}"
+        )),
+    }
+    // 对照组：普通程序不会设置 SO_REUSEADDR
+    match UdpSocket::bind(("0.0.0.0", PORT)) {
+        Ok(_) => log::info(&format!("普通绑定 0.0.0.0:{PORT}（对照）: 成功")),
+        Err(e) => log::error(&format!("普通绑定 0.0.0.0:{PORT}（对照）: {e}")),
+    }
+    log::info("==== 端口探测结束 ====");
+}
+
+fn log_shell(label: &str, program: &str, args: &[&str]) {
+    match std::process::Command::new(program).args(args).output() {
+        Ok(out) => {
+            // netsh 输出是系统代码页，中文可能乱码，端口数字不受影响
+            let text = String::from_utf8_lossy(&out.stdout);
+            log::info(&format!("-- {label} --\n{}", text.trim()));
+        }
+        Err(e) => log::error(&format!("-- {label} -- 执行失败: {e}")),
+    }
+}
+
+fn log_netstat(port: u16) {
+    let needle = format!(":{port}");
+    match std::process::Command::new("netstat")
+        .args(["-ano", "-p", "udp"])
+        .output()
+    {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let hits: Vec<&str> = text.lines().filter(|l| l.contains(&needle)).collect();
+            if hits.is_empty() {
+                log::info(&format!("-- 端口 {port} 占用 --\n未发现占用记录"));
+            } else {
+                log::info(&format!("-- 端口 {port} 占用 --\n{}", hits.join("\n")));
+            }
+        }
+        Err(e) => log::error(&format!("-- 端口 {port} 占用 -- 执行失败: {e}")),
+    }
 }
